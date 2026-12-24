@@ -295,6 +295,28 @@ def test_schema_prefix_case_insensitive(sql_database: SQLDatabase) -> None:
             "SELECT ARRAY[(SELECT id FROM users)] FROM t",
             "SELECT ARRAY[(SELECT id FROM s.users)] FROM s.t",
         ),
+        # parenthesised joins
+        (
+            "SELECT * FROM (a JOIN b ON a.id = b.id) JOIN (c JOIN d ON 1 = 1) ON 1 = 1",
+            "SELECT * FROM (s.a JOIN s.b ON a.id = b.id) JOIN (s.c JOIN s.d ON 1 = 1) ON 1 = 1",
+        ),
+        (
+            "SELECT * FROM ((a JOIN b ON 1 = 1) JOIN c ON 1 = 1)",
+            "SELECT * FROM ((s.a JOIN s.b ON 1 = 1) JOIN s.c ON 1 = 1)",
+        ),
+        # DELETE ... USING
+        (
+            "DELETE FROM t USING u, v WHERE t.id = u.id",
+            "DELETE FROM s.t USING s.u, s.v WHERE t.id = u.id",
+        ),
+        # MSSQL db..table is already qualified
+        ("SELECT * FROM db..t", "SELECT * FROM db..t"),
+        # Spark/Hive DISTRIBUTE BY / SORT BY / CLUSTER BY
+        (
+            "SELECT * FROM t DISTRIBUTE BY a, b SORT BY a, b",
+            "SELECT * FROM s.t DISTRIBUTE BY a, b SORT BY a, b",
+        ),
+        ("SELECT * FROM t CLUSTER BY a, b", "SELECT * FROM s.t CLUSTER BY a, b"),
     ],
 )
 def test_add_schema_prefix_to_sql(sql: str, expected: str) -> None:
@@ -315,3 +337,32 @@ def test_add_schema_prefix_to_sql_bracket_quotes() -> None:
     sql = "SELECT [FROM x] FROM [users]"
     expected = "SELECT [FROM x] FROM s.[users]"
     assert _add_schema_prefix_to_sql(sql, "s", bracket_quotes=True) == expected
+
+
+def test_add_schema_prefix_to_sql_nested_comments() -> None:
+    sql = "SELECT 1 /* /* x */ FROM y */ FROM users"
+    expected = "SELECT 1 /* /* x */ FROM y */ FROM s.users"
+    assert _add_schema_prefix_to_sql(sql, "s", nested_comments=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        (
+            "SELECT 1 # FROM x\nFROM users",
+            "SELECT 1 # FROM x\nFROM s.users",
+        ),
+        (
+            "SELECT 1--1 FROM users",
+            "SELECT 1--1 FROM s.users",
+        ),
+    ],
+)
+def test_add_schema_prefix_to_sql_mysql_comments(sql: str, expected: str) -> None:
+    assert _add_schema_prefix_to_sql(sql, "s", mysql_comments=True) == expected
+
+
+def test_schema_prefix_quotes_schema_when_needed(sql_database: SQLDatabase) -> None:
+    sql_database._schema = "my-schema"
+    result = sql_database._add_schema_prefix("SELECT * FROM users")
+    assert result == 'SELECT * FROM "my-schema".users'

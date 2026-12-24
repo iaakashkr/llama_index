@@ -62,7 +62,11 @@ _NOT_FUNCTION_NAMES = frozenset(
 
 
 def _tokenize_sql(
-    command: str, backslash_escapes: bool = False, bracket_quotes: bool = False
+    command: str,
+    backslash_escapes: bool = False,
+    bracket_quotes: bool = False,
+    nested_comments: bool = False,
+    mysql_comments: bool = False,
 ) -> List[Tuple[str, str, int]]:
     """
     Split SQL into (kind, text, start) tokens.
@@ -76,12 +80,25 @@ def _tokenize_sql(
         char = command[i]
         if char.isspace():
             i += 1
-        elif command.startswith("--", i):
+        elif (
+            command.startswith("--", i)
+            # MySQL only starts a comment at "-- " followed by whitespace
+            and (not mysql_comments or i + 2 >= n or command[i + 2] <= " ")
+        ) or (mysql_comments and char == "#"):
             end = command.find("\n", i)
             i = n if end == -1 else end
         elif command.startswith("/*", i):
-            end = command.find("*/", i + 2)
-            i = n if end == -1 else end + 2
+            depth, j = 1, i + 2
+            while depth and j < n:
+                if command.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                elif nested_comments and command.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                else:
+                    j += 1
+            i = j
         elif char == "'":
             # PostgreSQL E'...' strings always use backslash escapes
             escapes = backslash_escapes or (
@@ -184,6 +201,8 @@ def _add_schema_prefix_to_sql(
     schema: str,
     backslash_escapes: bool = False,
     bracket_quotes: bool = False,
+    nested_comments: bool = False,
+    mysql_comments: bool = False,
 ) -> str:
     """
     Add ``schema.`` in front of table names in FROM and JOIN clauses.
@@ -192,7 +211,9 @@ def _add_schema_prefix_to_sql(
     qualified are left alone. Text inside strings, comments and quoted
     identifiers is never treated as SQL.
     """
-    tokens = _tokenize_sql(command, backslash_escapes, bracket_quotes)
+    tokens = _tokenize_sql(
+        command, backslash_escapes, bracket_quotes, nested_comments, mysql_comments
+    )
     words = [text.lower() if kind == "word" else "" for kind, text, _ in tokens]
     cte_names = _cte_names(tokens, words)
 
@@ -214,7 +235,11 @@ def _add_schema_prefix_to_sql(
                 and (i + 1 >= len(words) or words[i + 1] not in ("select", "with"))
             )
             function_parens.append(is_call)
-            expect_table = False
+            # FROM (a JOIN b ...) is a parenthesised join, not a subquery
+            expect_table = expect_table and (
+                i + 1 >= len(words)
+                or words[i + 1] not in ("select", "with", "values", "table")
+            )
             continue
 
         if kind == "punct" and token == ")":
@@ -242,8 +267,12 @@ def _add_schema_prefix_to_sql(
                 ):
                     end += 2
                 is_function = end + 1 < len(tokens) and tokens[end + 1][1] == "("
+                # MSSQL db..table
+                is_qualified = end > i or (
+                    i + 1 < len(tokens) and tokens[i + 1][1] == "."
+                )
                 if (
-                    end == i
+                    not is_qualified
                     and not is_function
                     and _unquote(token).lower() not in cte_names
                 ):
@@ -259,9 +288,18 @@ def _add_schema_prefix_to_sql(
                 from_depths.append(depth)
             expect_table = True
         elif depth in from_depths:
+            next_token = tokens[i + 1][1] if i + 1 < len(tokens) else ""
             if kind == "punct" and token == ",":
                 expect_table = True
-            elif word in _FROM_LIST_END:
+            elif word == "using" and next_token != "(":
+                # DELETE FROM t USING u
+                expect_table = True
+            elif word in _FROM_LIST_END or (
+                # Spark/Hive DISTRIBUTE BY, SORT BY, CLUSTER BY
+                word in ("distribute", "sort", "cluster")
+                and i + 1 < len(words)
+                and words[i + 1] == "by"
+            ):
                 from_depths.remove(depth)
 
     parts: List[str] = []
@@ -489,11 +527,21 @@ class SQLDatabase:
         if not self._schema:
             return command
         dialect = self._engine.dialect.name
+        schema = self._schema
+        # quote names like "my-schema"; dotted names are left as given
+        if (
+            "." not in schema
+            and schema[:1] not in _CLOSING_QUOTE
+            and not _WORD.fullmatch(schema)
+        ):
+            schema = self._engine.dialect.identifier_preparer.quote_identifier(schema)
         return _add_schema_prefix_to_sql(
             command,
-            self._schema,
+            schema,
             backslash_escapes=dialect in ("mysql", "mariadb"),
             bracket_quotes=dialect in ("mssql", "sqlite"),
+            nested_comments=dialect == "postgresql",
+            mysql_comments=dialect in ("mysql", "mariadb"),
         )
 
     def run_sql(self, command: str) -> Tuple[str, Dict]:
